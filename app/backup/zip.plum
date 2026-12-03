@@ -72,137 +72,117 @@ let advance (control: Control) (bytes: Int) (name: String): Result[Unit, String]
         checkpoint(control, control.stage.get(), name)
     } else { Ok(()) }
 }
-// Iteration matters here: recursive Result callbacks retain prior byte buffers
-// until the chain unwinds, making peak memory proportional to a large cover.
+// Keep chunk traversal iterative: each callback returns before the next read,
+// releasing the previous Bytes. Recursive callbacks retained whole-file data.
 let copy_disk (source: platform.Reader) (dest: Os.File) (size: Int) (initial_crc: Int) (name: String) (c: Control): Result[Int, String] = {
-    let remaining = size;
-    let crc = initial_crc;
-    let error = "";
+    let result: Result[Int, String] = Ok(initial_crc);
     for part in 0..((size + 65535) / 65536) {
-        if error == "" {
-            let wanted = Int.min(65536, remaining);
-            match source.read(wanted) {
-                Err(e) => { error = e; },
-                Ok(bytes) => if bytes.len() != wanted { error = "Cover changed during backup: ".concat(name); }
-                    else {
-                        let written = Result.and_then(write_all(dest, bytes, c), |ignored| advance(c, bytes.len(), name));
-                        match written { Err(e) => { error = e; }, Ok(_) => {
-                            crc = crc_update(c.table, crc, bytes); remaining = remaining - bytes.len();
-                        } };
-                    },
-            };
-        };
+        result = result |> Result.and_then(_, |crc| {
+            let wanted = Int.min(65536, size - part * 65536);
+            source.read(wanted) |> Result.and_then(_, |bytes|
+                if bytes.len() != wanted { Err("Cover changed during backup: ".concat(name)) }
+                else {
+                    write_all(dest, bytes, c)
+                        |> Result.and_then(_, |ignored| advance(c, bytes.len(), name))
+                        |> Result.map(_, |ignored| crc_update(c.table, crc, bytes))
+                })
+        });
     };
-    if error != "" { Err(error) }
-    else { Result.and_then(source.read(1), |extra|
-        if extra.is_empty() { Ok(crc) } else { Err("Cover changed during backup: ".concat(name)) }) }
+    result |> Result.and_then(_, |crc|
+        source.read(1) |> Result.and_then(_, |extra|
+            if extra.is_empty() { Ok(crc) } else { Err("Cover changed during backup: ".concat(name)) }))
 }
-let copy_inline (bytes: Bytes) (dest: Os.File) (offset: Int) (initial_crc: Int) (name: String) (c: Control): Result[Int, String] = {
-    let crc = initial_crc;
-    let error = "";
-    for part in 0..((bytes.len() - offset + 65535) / 65536) {
-        if error == "" {
-            let start = offset + part * 65536;
+let copy_inline (bytes: Bytes) (dest: Os.File) (initial_crc: Int) (name: String) (c: Control): Result[Int, String] = {
+    let result: Result[Int, String] = Ok(initial_crc);
+    for part in 0..((bytes.len() + 65535) / 65536) {
+        result = result |> Result.and_then(_, |crc| {
+            let start = part * 65536;
             let chunk = bytes.slice(start, Int.min(bytes.len(), start + 65536));
-            let written = Result.and_then(write_all(dest, chunk, c), |ignored| advance(c, chunk.len(), name));
-            match written { Err(e) => { error = e; }, Ok(_) => { crc = crc_update(c.table, crc, chunk); } };
-        };
+            write_all(dest, chunk, c)
+                |> Result.and_then(_, |ignored| advance(c, chunk.len(), name))
+                |> Result.map(_, |ignored| crc_update(c.table, crc, chunk))
+        });
     };
-    if error == "" { Ok(crc) } else { Err(error) }
+    result
 }
 let write_entry (file: Os.File) (input: Input) (c: Control): Result[Entry, String] =
-    Result.and_then(file.seek(0, Current), |offset| {
+    file.seek(0, Current) |> Result.and_then(_, |offset| {
         let entry = Entry { name: input.name, size: input.size, crc: 0, offset: offset };
-        Result.and_then(write_all(file, local_header(entry), c), |ignored| {
-            let copied = if input.path == "" { copy_inline(input.data, file, 0, 4294967295, input.name, c) }
-                else { Result.and_then(platform.open_reader(input.path), |source| copy_disk(source, file, input.size, 4294967295, input.name, c)) };
-            Result.and_then(copied, |crc| {
+        write_all(file, local_header(entry), c)
+            |> Result.and_then(_, |ignored|
+                if input.path == "" { copy_inline(input.data, file, 4294967295, input.name, c) }
+                else { platform.open_reader(input.path) |> Result.and_then(_, |source| copy_disk(source, file, input.size, 4294967295, input.name, c)) })
+            |> Result.and_then(_, |crc| {
                 let complete = Entry { crc: crc ^ 4294967295, ..entry };
-                Result.and_then(file.seek(offset, Start), |ignored|
-                    Result.and_then(write_all(file, local_header(complete), c), |ignored|
-                        Result.and_then(file.seek(0, End), |ignored|
-                            Result.map(checkpoint(c, Writing, input.name), |ignored| complete))))
+                file.seek(offset, Start)
+                    |> Result.and_then(_, |ignored| write_all(file, local_header(complete), c))
+                    |> Result.and_then(_, |ignored| file.seek(0, End))
+                    |> Result.and_then(_, |ignored| checkpoint(c, Writing, input.name))
+                    |> Result.map(_, |ignored| complete)
             })
-        })
     })
-let write_entries (file: Os.File) (inputs: Array[Input]) (index: Int) (entries: Array[Entry]) (c: Control): Result[Array[Entry], String] = {
-    let collected = entries;
-    let error = "";
-    for i in index..inputs.len() {
-        if error == "" { match write_entry(file, inputs[i], c) {
-            Err(e) => { error = e; }, Ok(entry) => { collected = collected.push(entry); },
-        }; };
-    };
-    if error == "" { Ok(collected) } else { Err(error) }
+let write_entries (file: Os.File) (inputs: Array[Input]) (c: Control): Result[Array[Entry], String] = {
+    let initial: Result[Array[Entry], String] = Ok([]);
+    Array.fold(inputs, initial, |result, input|
+        result |> Result.and_then(_, |entries|
+            write_entry(file, input, c) |> Result.map(_, |entry| entries.push(entry))))
 }
-let write_central (file: Os.File) (entries: Array[Entry]) (index: Int) (c: Control): Result[Unit, String] = {
-    let error = "";
-    for i in index..entries.len() {
-        if error == "" { match write_all(file, central_header(entries[i]), c) { Err(e) => { error = e; }, Ok(_) => () }; };
-    };
-    if error == "" { Ok(()) } else { Err(error) }
+let write_central (file: Os.File) (entries: Array[Entry]) (c: Control): Result[Unit, String] = {
+    let initial: Result[Unit, String] = Ok(());
+    Array.fold(entries, initial, |result, entry|
+        result |> Result.and_then(_, |ignored| write_all(file, central_header(entry), c)))
 }
 let write_zip (path: String) (inputs: Array[Input]) (c: Control): Result[Array[Entry], String] =
-    Result.and_then(Os.open(path, Write), |file|
-        Result.and_then(write_entries(file, inputs, 0, [], c), |entries|
-            Result.and_then(file.seek(0, Current), |offset|
-                Result.and_then(write_central(file, entries, 0, c), |ignored|
-                    Result.and_then(file.seek(0, Current), |end|
-                        Result.and_then(write_all(file, end_record(entries.len(), end - offset, offset), c), |ignored|
-                            Result.map(file.close(), |ignored| entries)))))))
+    Os.open(path, Write) |> Result.and_then(_, |file|
+        write_entries(file, inputs, c) |> Result.and_then(_, |entries|
+            file.seek(0, Current) |> Result.and_then(_, |offset|
+                write_central(file, entries, c)
+                    |> Result.and_then(_, |ignored| file.seek(0, Current))
+                    |> Result.and_then(_, |end| write_all(file, end_record(entries.len(), end - offset, offset), c))
+                    |> Result.and_then(_, |ignored| file.close())
+                    |> Result.map(_, |ignored| entries))))
 
 let expect_bytes (file: platform.Reader) (expected: Bytes): Result[Unit, String] =
-    Result.and_then(read_exact(file, expected.len(), Bytes.empty(())), |actual|
+    read_exact(file, expected.len(), Bytes.empty(())) |> Result.and_then(_, |actual|
         if actual == expected { Ok(()) } else { Err("Backup verification failed: archive metadata differs.") })
 let verify_payload (file: platform.Reader) (size: Int) (initial_crc: Int) (name: String) (c: Control): Result[Int, String] = {
-    let remaining = size;
-    let crc = initial_crc;
-    let error = "";
+    let result: Result[Int, String] = Ok(initial_crc);
     for part in 0..((size + 65535) / 65536) {
-        if error == "" {
-            let wanted = Int.min(65536, remaining);
-            match file.read(wanted) {
-                Err(e) => { error = e; },
-                Ok(bytes) => if bytes.len() != wanted { error = "Backup verification failed: incomplete file ".concat(name); }
-                    else { match advance(c, bytes.len(), name) { Err(e) => { error = e; }, Ok(_) => {
-                        crc = crc_update(c.table, crc, bytes); remaining = remaining - bytes.len();
-                    } }; },
-            };
-        };
+        result = result |> Result.and_then(_, |crc| {
+            let wanted = Int.min(65536, size - part * 65536);
+            file.read(wanted) |> Result.and_then(_, |bytes|
+                if bytes.len() != wanted { Err("Backup verification failed: incomplete file ".concat(name)) }
+                else { advance(c, bytes.len(), name) |> Result.map(_, |ignored| crc_update(c.table, crc, bytes)) })
+        });
     };
-    if error == "" { Ok(crc ^ 4294967295) } else { Err(error) }
+    result |> Result.map(_, |crc| crc ^ 4294967295)
 }
-let verify_entries (file: platform.Reader) (entries: Array[Entry]) (index: Int) (c: Control): Result[Unit, String] = {
-    let error = "";
-    for i in index..entries.len() {
-        if error == "" {
-            let entry = entries[i];
-            let checked = Result.and_then(expect_bytes(file, local_header(entry)), |ignored|
-                Result.and_then(verify_payload(file, entry.size, 4294967295, entry.name, c), |crc|
-                    if crc != entry.crc { Err("Backup verification failed: checksum differs for ".concat(entry.name)) }
-                    else { checkpoint(c, Verifying, entry.name) }));
-            match checked { Err(e) => { error = e; }, Ok(_) => () };
-        };
-    };
-    if error == "" { Ok(()) } else { Err(error) }
+let verify_entries (file: platform.Reader) (entries: Array[Entry]) (c: Control): Result[Unit, String] = {
+    let initial: Result[Unit, String] = Ok(());
+    Array.fold(entries, initial, |result, entry|
+        result
+            |> Result.and_then(_, |ignored| expect_bytes(file, local_header(entry)))
+            |> Result.and_then(_, |ignored| verify_payload(file, entry.size, 4294967295, entry.name, c))
+            |> Result.and_then(_, |crc|
+                if crc != entry.crc { Err("Backup verification failed: checksum differs for ".concat(entry.name)) }
+                else { checkpoint(c, Verifying, entry.name) }))
 }
-let verify_central (file: platform.Reader) (entries: Array[Entry]) (index: Int): Result[Unit, String] = {
-    let error = "";
-    for i in index..entries.len() {
-        if error == "" { match expect_bytes(file, central_header(entries[i])) { Err(e) => { error = e; }, Ok(_) => () }; };
-    };
-    if error == "" { Ok(()) } else { Err(error) }
+let verify_central (file: platform.Reader) (entries: Array[Entry]): Result[Unit, String] = {
+    let initial: Result[Unit, String] = Ok(());
+    Array.fold(entries, initial, |result, entry|
+        result |> Result.and_then(_, |ignored| expect_bytes(file, central_header(entry))))
 }
 let verify_zip (path: String) (entries: Array[Entry]) (c: Control): Result[Unit, String] =
-    Result.and_then(platform.open_reader(path), |file|
-        Result.and_then(verify_entries(file, entries, 0, c), |ignored|
-            Result.and_then(file.position(), |offset|
-                Result.and_then(verify_central(file, entries, 0), |ignored|
-                    Result.and_then(file.position(), |end|
-                        Result.and_then(expect_bytes(file, end_record(entries.len(), end - offset, offset)), |ignored|
-                            Result.and_then(file.read(1), |extra|
-                                if extra.is_empty() { Ok(()) } else { Err("Backup verification failed: trailing data.") })))))))
-
+    platform.open_reader(path) |> Result.and_then(_, |file|
+        verify_entries(file, entries, c)
+            |> Result.and_then(_, |ignored| file.position())
+            |> Result.and_then(_, |offset|
+                verify_central(file, entries)
+                    |> Result.and_then(_, |ignored| file.position())
+                    |> Result.and_then(_, |end| expect_bytes(file, end_record(entries.len(), end - offset, offset))))
+            |> Result.and_then(_, |ignored| file.read(1))
+            |> Result.and_then(_, |extra|
+                if extra.is_empty() { Ok(()) } else { Err("Backup verification failed: trailing data.") }))
 
 pub let test_backup_crc_matches_standard_vector (): Unit = {
     assert_eq(crc_update(crc_table(()), 4294967295, "123456789".as_bytes()) ^ 4294967295, 3421780262);

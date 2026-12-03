@@ -227,3 +227,9 @@ remain outstanding.
 - Backup validation exposed two minimized Plum 0.0.41 defects: File.read TLS
   scratch allocations surviving task exit and struct literal field-order crashes.
   Reproductions and bounded workarounds are recorded in `PLUM-CANDIDATES.md`.
+
+- Backup review follow-up: export/ZIP control flow now uses Plum pipelines,
+  collection folds and typed Result accumulators instead of string error flags.
+  Streaming still releases each 64 KiB chunk before the next read. The real-input
+  UI fixture waits for fresh rendered Ready/Completed/Cancelled events through
+  an opt-in stderr trace, rather than assuming preflight finishes after a delay.

@@ -115,8 +115,11 @@ xvfb-run -a -s '-screen 0 1600x1000x24' mise exec -- python3 tests/backup_ui.py
 ```
 
 The UI check uses temporary data and verifies review-before-start, successful
-publication, Escape cancellation and window close with a pending review. Reports
-are kept in `build/backup-*.log` and `build/backup-memory.json`.
+publication, Escape cancellation and window close with a pending review. It enables
+`POWERLAUNCH_BACKUP_UI_TRACE=1` to observe stage transitions after the UI renders
+them. Each review waits for a fresh `Ready` event; completion and cancellation
+also wait for their terminal events, with bounded waits and process/log diagnostics.
+Normal runs emit no state trace. Reports are kept in `build/backup-*.log` and `build/backup-memory.json`.
 
 ## Plum 0.0.41 workarounds
 

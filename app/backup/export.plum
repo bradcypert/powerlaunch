@@ -25,16 +25,13 @@ let checkpoint (c: Control) (stage: Stage) (message: String): Result[Unit, Strin
     let sent = c.events.send(report(c, stage, message));
     if sent.is_ok() && c.commands.recv().unwrap_or(false) { Ok(()) } else { Err("Backup cancelled.") }
 }
-let cover_names (lib: library.Library): Array[String] = {
-    let names: Array[String] = [];
-    let seen: Set[String] = Set.new(());
-    for game in lib.games {
-        if game.cover != "" && !Set.contains(seen, game.cover) {
-            seen = Set.insert(seen, game.cover); names = names.push(game.cover);
-        };
-    };
-    Array.sort_by(names, |a,b| a <= b)
-}
+let cover_names (lib: library.Library): Array[String] =
+    lib.games
+        |> Array.map(_, |game| game.cover)
+        |> Array.filter(_, |name| name != "")
+        |> Set.from_array
+        |> Set.to_array
+        |> Array.sort_by(_, |a,b| a <= b)
 let manifest (games: Int) (covers: Int): Result[String, String] = json_stringify(JsonObject([
     JsonEntry { key: "format", value: JsonString("powerlaunch-library-backup") },
     JsonEntry { key: "version", value: JsonNumber(1.0) },
@@ -45,66 +42,61 @@ let manifest (games: Int) (covers: Int): Result[String, String] = json_stringify
     JsonEntry { key: "excluded", value: JsonArray(Array.map(["game installations", "game saves", "thumbnails", "temporary drafts"], |s| JsonString(s))) },
 ]))
 let inline_input (name: String) (text: String): Input = Input { name: name, path: "", data: text.as_bytes(), size: text.as_bytes().len() }
-let plan_covers (root: String) (names: Array[String]) (index: Int) (inputs: Array[Input]) (c: Control): Result[Array[Input], String] = {
-    let planned = inputs;
-    let error = "";
-    for i in index..names.len() {
-        if error == "" {
-            let name = names[i];
-            let path = root.concat("/artwork/").concat(name);
-            let inspected = Result.and_then(checkpoint(c, Checking, name), |ignored| Os.stat(path));
-            match inspected {
-                Err(e) => { error = e; },
-                Ok(info) => if info.is_directory { error = "Expected a cover file: ".concat(name); }
-                    else if info.size < 0 || info.size >= 4294967295 { error = "Cover is too large for this backup format: ".concat(name); }
-                    else {
-                        c.done.set(i + 1);
-                        planned = planned.push(Input { name: "artwork/".concat(name), path: path, data: Bytes.empty(()), size: info.size });
-                    },
-            };
-        };
-    };
-    if error == "" { Ok(planned) } else { Err(error) }
+let plan_cover (root: String) (name: String) (c: Control): Result[Input, String] = {
+    let path = root.concat("/artwork/").concat(name);
+    checkpoint(c, Checking, name)
+        |> Result.and_then(_, |ignored| Os.stat(path))
+        |> Result.and_then(_, |info|
+            if info.is_directory { Err("Expected a cover file: ".concat(name)) }
+            else if info.size < 0 || info.size >= 4294967295 { Err("Cover is too large for this backup format: ".concat(name)) }
+            else {
+                c.done.set(c.done.get() + 1);
+                Ok(Input { name: "artwork/".concat(name), path: path, data: Bytes.empty(()), size: info.size })
+            })
 }
+let plan_covers (root: String) (names: Array[String]) (inputs: Array[Input]) (c: Control): Result[Array[Input], String] =
+    Array.fold(names, Ok(inputs), |planned, name|
+        planned |> Result.and_then(_, |entries|
+            plan_cover(root, name, c) |> Result.map(_, |entry| entries.push(entry))))
 let build_plan (root: String) (lib: library.Library) (names: Array[String]) (c: Control): Result[Array[Input], String] =
-    Result.and_then(library.encode(lib), |json|
-        Result.and_then(library.decode(json), |validated|
-            Result.and_then(manifest(lib.games.len(), names.len()), |description|
+    library.encode(lib) |> Result.and_then(_, |json|
+        library.decode(json)
+            |> Result.and_then(_, |validated| manifest(lib.games.len(), names.len()))
+            |> Result.and_then(_, |description|
                 if names.len() > 65532 { Err("Too many artwork files for ZIP32 backup (maximum 65,532).") }
-                else { plan_covers(root, names, 0, [inline_input("backup.json", description), inline_input("library.json", json)], c) })))
-let payload_size (inputs: Array[Input]): Int = {
-    let size = 0;
-    for input in inputs { size = size + input.size; };
-    size
-}
+                else { plan_covers(root, names, [inline_input("backup.json", description), inline_input("library.json", json)], c) }))
+let payload_size (inputs: Array[Input]): Int =
+    Array.fold(inputs, 0, |size, input| size + input.size)
 let validate_plan (inputs: Array[Input]): Result[Unit, String] = {
-    let size = 22;
-    let valid = true;
-    for input in inputs {
-        let name_size = input.name.as_bytes().len();
-        if name_size > 65535 { valid = false; };
-        size = size + input.size + 76 + 2 * name_size;
-    };
-    if !valid || size >= 4294967295 { Err("Backup exceeds the ZIP32 size/name limits (archive must be smaller than 4 GiB).") }
-    else { Ok(()) }
+    let initial: Result[Int, String] = Ok(22);
+    Array.fold(inputs, initial, |result, input|
+        result |> Result.and_then(_, |size| {
+            let name_size = input.name.as_bytes().len();
+            let total = size + input.size + 76 + 2 * name_size;
+            if name_size > 65535 || total >= 4294967295 {
+                Err("Backup exceeds the ZIP32 size/name limits (archive must be smaller than 4 GiB).")
+            } else { Ok(total) }
+        })) |> Result.map(_, |size| ())
 }
 let export_staged (staging: String) (inputs: Array[Input]) (c: Control): Result[Unit, String] = {
     let path = staging.concat("/backup.zip");
     c.done.set(0); c.last_report.set(0); c.stage.set(Writing);
-    Result.and_then(checkpoint(c, Writing, "Writing library and artwork"), |ignored|
-        Result.and_then(write_zip(path, inputs, c), |entries| {
+    checkpoint(c, Writing, "Writing library and artwork")
+        |> Result.and_then(_, |ignored| write_zip(path, inputs, c))
+        |> Result.and_then(_, |entries| {
             c.done.set(0); c.last_report.set(0); c.stage.set(Verifying);
-            Result.and_then(checkpoint(c, Verifying, "Checking archive contents"), |ignored|
-                Result.and_then(verify_zip(path, entries, c), |ignored|
-                    Result.and_then(checkpoint(c, Verifying, "Ready to publish verified backup"), |ignored|
-                        platform.publish_new(path, c.destination))))
-        }))
+            checkpoint(c, Verifying, "Checking archive contents")
+                |> Result.and_then(_, |ignored| verify_zip(path, entries, c))
+        })
+        |> Result.and_then(_, |ignored| checkpoint(c, Verifying, "Ready to publish verified backup"))
+        |> Result.and_then(_, |ignored| platform.publish_new(path, c.destination))
 }
 let export_plan (staging: String) (inputs: Array[Input]) (c: Control): Result[String, String] =
-    Result.and_then(validate_plan(inputs), |ignored| {
+    validate_plan(inputs) |> Result.and_then(_, |ignored| {
         c.done.set(0); c.total.set(payload_size(inputs));
-        Result.and_then(checkpoint(c, Ready, "Includes saved metadata and all referenced managed artwork."), |ignored|
-            Result.and_then(Os.make_dir(staging), |ignored| {
+        checkpoint(c, Ready, "Includes saved metadata and all referenced managed artwork.")
+            |> Result.and_then(_, |ignored| Os.make_dir(staging))
+            |> Result.and_then(_, |ignored| {
                 let result = export_staged(staging, inputs, c);
                 let cleanup = Os.remove_tree(staging);
                 match result {
@@ -114,14 +106,18 @@ let export_plan (staging: String) (inputs: Array[Input]) (c: Control): Result[St
                     Ok(_) => Ok(match cleanup { Ok(_) => "Backup saved and verified.",
                         Err(_) => "Backup saved. Temporary cleanup failed: ".concat(staging) }),
                 }
-            }))
+            })
     })
 let worker (root: String) (lib: library.Library) (staging: String) (c: Control): Unit = {
     let result = if c.destination.contains("\u{0000}") || !Path.is_absolute(c.destination) {
         Err("Choose an absolute backup filename.")
-    } else { Result.and_then(Os.exists(c.destination), |exists|
-        if exists { Err("Destination already exists. Choose a new backup filename.") }
-        else { Result.and_then(build_plan(root, lib, cover_names(lib), c), |inputs| export_plan(staging, inputs, c)) }) };
+    } else {
+        Os.exists(c.destination)
+            |> Result.and_then(_, |exists|
+                if exists { Err("Destination already exists. Choose a new backup filename.") }
+                else { build_plan(root, lib, cover_names(lib), c) })
+            |> Result.and_then(_, |inputs| export_plan(staging, inputs, c))
+    };
     let progress = match result {
         Ok(message) => report(c, Completed, message),
         Err(e) => report(c, if e.starts_with("Backup cancelled.") { Cancelled } else { Failed }, e),

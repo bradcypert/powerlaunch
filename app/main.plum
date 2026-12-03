@@ -450,6 +450,18 @@ let draw_backup (s: workflow.State) (export: backup.Session): BackupView = {
     BackupView { state: if back { flow.request(acc, ShowLibrary) } else { acc }, export: next }
 }
 
+// Emit only rendered transitions, on stderr to avoid buffered stdout. Tests can
+// synchronize with the actual screen without delaying normal application work.
+let trace_backup (before: backup.Stage) (after: backup.Stage): Unit = {
+    if before != after && Os.env_var("POWERLAUNCH_BACKUP_UI_TRACE").unwrap_or("") == "1" {
+        let name = match after {
+            Idle => "Idle", Checking => "Checking", Ready => "Ready", Writing => "Writing",
+            Verifying => "Verifying", Completed => "Completed", Failed => "Failed", Cancelled => "Cancelled",
+        };
+        Os.write_stderr("POWERLAUNCH_BACKUP_UI ".concat(name).concat("\n"));
+    };
+}
+
 let loop (s: workflow.State) (loader: desktop.CoverLoader) (export: backup.Session): Unit =
     if s.quit || ui.done(()) {
         let cleanup = storage.release_artwork(s.artwork, UnchangedArtwork);
@@ -489,6 +501,7 @@ let loop (s: workflow.State) (loader: desktop.CoverLoader) (export: backup.Sessi
             Err(e) => message(next, "Could not remove the temporary pasted cover: ".concat(e)),
         };
         ui.end(());
+        trace_backup(export.progress.stage, current_export.progress.stage);
         loop(released, loader, rendered.export)
     }
 
